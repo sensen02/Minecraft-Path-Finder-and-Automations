@@ -1,0 +1,1500 @@
+#![allow(dead_code, non_upper_case_globals, non_snake_case)]
+
+use std::collections::{HashMap, HashSet, VecDeque, BinaryHeap};
+use std::cmp::Ordering;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+pub static BOT: OnceLock<Client> = OnceLock::new();
+
+pub fn bot() -> &'static Client {
+    BOT.get().expect("BOT has not been initialized yet")
+}
+use std::fs;
+use std::time::{Duration, Instant};
+
+use azalea::block::{BlockState, BlockTrait};
+use azalea::inventory::ItemStack;
+use azalea::{Client, EntityRef, BlockPos};
+use azalea_inventory::operations::SwapClick;
+use azalea_physics::collision::BlockWithShape;
+use crate::{walk_forward, jump, stop, get_position, get_block, send_chat};
+
+// ============ 全局参数 ============
+const WALK_COST: f64 = 1.0;
+const BREAK_COST: f64 = 10.0;
+const JUMP_COST: f64 = 2.0;
+const FALL_COST: f64 = 1.0;
+const ENCHANT_EFFICIENCY_BONUS: f64 = 0.3;
+const ENCHANT_UNBREAKING_BONUS: f64 = 0.2;
+const ENCHANT_FALLEN_PROTECTION_BONUS: f64 = 0.2;
+const SATURATION_COST: f64 = 0.5;
+const PLACE_BLOCK_COST: f64 = 6.0;
+
+const MAG: f64 = 1.0;
+const MOVEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+// 移动代价常量
+const COST_SURFACE_MOVE: f64 = 1.0;
+const COST_UG_WALK: f64 = 1.2;
+const COST_UG_UP: f64 = 2.5;
+const COST_UG_DOWN: f64 = 1.2;
+const COST_DAMAGE:f64 = 40.0;
+
+// 硬度表（运行时可变，用 Mutex 保护）
+static HARDNESS: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// 当前最佳镐子的综合破坏效率
+static BEST_EFFICIENCY: LazyLock<Mutex<f64>> = LazyLock::new(|| Mutex::new(1.0));
+
+// 不可破坏方块黑名单
+static block_cannot_break: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(|| Mutex::new({
+    let mut set = HashSet::new();
+    set.insert("minecraft:bedrock");
+    set.insert("minecraft:barrier");
+    set.insert("minecraft:command_block");
+    set.insert("minecraft:structure_block");
+    set.insert("minecraft:jigsaw");
+    set.insert("minecraft:repeating_command_block");
+    set.insert("minecraft:chain_command_block");
+    set
+}));
+
+// 危险方块黑名单
+static block_dangerous: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(|| Mutex::new({
+    let mut set = HashSet::new();
+    set.insert("minecraft:lava");
+    set.insert("minecraft:flowing_lava");
+    set.insert("minecraft:fire");
+    set.insert("minecraft:flowing_water");
+    set.insert("minecraft:water");
+    set
+}));
+
+// 1. 定义白名单（这些方块通常被认为是可以用来搭路的“廉价方块”）
+const BUILD_BLOCKS_WHITELIST: &[&str] = &[
+"minecraft:dirt",
+"minecraft:cobblestone",
+"minecraft:stone",
+"minecraft:netherrack",
+"minecraft:andesite",
+"minecraft:diorite",
+"minecraft:granite",
+"minecraft:deepslate",
+"minecraft:cobbled_deepslate",
+"minecraft:tuff",
+];
+
+
+// ============ 世界,路径缓存 ============
+
+type WorldCache = HashMap<(i32, i32, i32), Option<BlockState>>;
+static SURFACE_HEIGHT: LazyLock<Mutex<i32>> = LazyLock::new(|| Mutex::new(64));
+static BLOCK_CACHE: LazyLock<Mutex<WorldCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PATH_CACHE: LazyLock<Mutex<VecDeque<(f64, f64, f64)>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+static VISITED_CACHE: LazyLock<Mutex<HashMap<(i32, i32, i32), f64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static BEST_FATHER:  LazyLock<Mutex<HashMap<(i32, i32, i32), (i32, i32, i32)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+//硬度表文件路径,不同人电脑路径不同,自己修改
+const PATH: &str = r"C:\Users\sense\my-paper\src\hardness.txt";
+
+
+// =========== 辅助数据,例如存储是否计算过surface ======
+
+static CURRENT_TREND: LazyLock<Mutex<MovementTrend>> = LazyLock::new(|| Mutex::new(MovementTrend::ClosingIn));
+
+#[derive(Clone, Copy, PartialEq, Debug)] // 添加这一行
+enum MovementTrend {
+    ClosingIn,      // 正在靠近
+    DriftingAway,   // 正在远离
+    Stuck,          // 卡住了（距离没变）
+}
+
+#[derive(PartialEq, Debug)]
+pub enum MoveStatus {
+    Finished,      // 到达目标点
+    Moving,        // 正在移动中
+    ERROR,         // 缺少方块（用于搭路或垫脚）
+    NoMaterials,   // 缺少搭路材料
+    Blocked(String),// 被阻挡
+}// 移动返回信息
+
+pub enum StepStatus {
+    Reached,
+    Near, // 接近中，但还不够近
+    FarAway,     // 离目标太远或出错
+}
+
+#[derive(Clone, PartialEq)]
+enum StepKind {
+    Forward,
+    ForwardUp,
+    Diagonal,
+    Down,
+    Up,
+    Precise,
+}
+
+#[derive(Clone)]
+struct ActiveStep {
+    kind: StepKind,
+    target: (f64, f64, f64),
+    start_time: Instant,
+}
+
+static last_dist: LazyLock<Mutex<f64>> = LazyLock::new(|| Mutex::new(99.9));//记录上一次距离,记得每次都初始化为极大值哦
+
+const MIN_ACCEPTER_DEVIATION:f64 = 0.22;
+
+/// f64 → 所在方块的整数坐标（向负无穷取整，正确处理负坐标）
+fn f2i(x: f64) -> i32 { x.floor() as i32 }
+
+static IS_MINING: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+// 最重要的目标位置
+static TARGET: LazyLock<Mutex<Option<(i32,i32,i32)>>> = LazyLock::new(|| Mutex::new(None));
+// 是否停止
+static IS_PAUSE: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+static IS_TARGET_CHANGE: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+static CUR_STEP: LazyLock<Mutex<Option<ActiveStep>>> = LazyLock::new(|| Mutex::new(None));
+static IS_EXECUTING: AtomicBool = AtomicBool::new(false);
+
+fn reset_executing() {
+    IS_EXECUTING.store(false, AtomicOrdering::Release);
+}
+type FoodData = (i32, f64);
+// 不包含3个坐标同时变化的
+// 平面,即走1格
+const HORIZONTAL_NEIGHBORS: [(i32, i32, i32); 4] = [
+    (1,0,0), (-1,0,0), (0,0,1),(0,0,-1)
+];
+//垂直挖掘
+const VERTICAL_UP: (i32, i32, i32) = (0, 1, 0);
+const VERTICAL_DOWN: (i32, i32, i32) = (0, -1, 0);
+const VERTICAL_UP_DIAGNAL: [(i32, i32, i32);4] = [(0, 1, 1),(1,1,0),(-1,1,0),(0,1,-1)];
+//垂直摔落:Astar内部处理,这个方法特殊,这里没写错,垂直高度是根据地形
+const VERTICAL_FORWARD_DOWN: [(i32,i32,i32);4] = [(0, 0, 1),(1,0,0),(-1,0,0),(0,0,-1)];
+//平面,对角线走根号2格
+const HORIZONTAL_DIAGNAL: [(i32, i32, i32); 4] = [
+    (1, 0, 1), (1, 0, -1), (-1, 0, -1), (-1, 0, 1)
+];
+// 临近方块
+const SORROUND_SPACE: [(i32,i32,i32); 10] = [
+    (1,0,1),(1,0,-1),(-1,0,-1),(-1,0,1),
+    (1,1,1),(1,1,-1),(-1,1,-1),(-1,1,1),
+    (0,-1,0),(0,2,0)
+];
+
+static TRIED_TIMES: LazyLock<Mutex<i32>> = LazyLock::new(|| Mutex::new(0));
+static protection_time:  LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));//除了precise之外的动作都有0.5秒保护
+static is_init: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+static is_debug: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+static tot_block: LazyLock<Mutex<i32>> = LazyLock::new(|| Mutex::new(0));
+static HEALTH: LazyLock<Mutex<f64>> = LazyLock::new(|| Mutex::new(0.0));
+static TICK: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+static FOOD_MAP: LazyLock<HashMap<&'static str, FoodData>> = LazyLock::new(|| {
+    let mut m = HashMap::new();
+    m.insert("minecraft:cooked_beef", (8, 12.8));
+    m.insert("minecraft:cooked_porkchop", (8, 12.8));
+    m.insert("minecraft:cooked_mutton", (6, 9.6));
+    m.insert("minecraft:cooked_chicken", (6, 7.2));
+    m.insert("minecraft:cooked_rabbit", (5, 6.0));
+    m.insert("minecraft:cooked_salmon", (6, 9.6));
+    m.insert("minecraft:cooked_cod", (5, 6.0));
+    m.insert("minecraft:beef", (3, 1.8));
+    m.insert("minecraft:porkchop", (3, 1.8));
+    m.insert("minecraft:mutton", (2, 1.2));
+    m.insert("minecraft:chicken", (2, 1.2));
+    m.insert("minecraft:rabbit", (2, 1.8));
+    m.insert("minecraft:cod", (2, 0.4));
+    m.insert("minecraft:salmon", (2, 0.4));
+    m.insert("minecraft:bread", (5, 6.0));
+    m.insert("minecraft:pumpkin_pie", (8, 4.8));
+    m.insert("minecraft:cake", (14, 2.8));
+    m.insert("minecraft:cookie", (2, 0.4));
+    m.insert("minecraft:mushroom_stew", (6, 7.2));
+    m.insert("minecraft:beetroot_soup", (6, 7.2));
+    m.insert("minecraft:rabbit_stew", (10, 12.0));
+    m.insert("minecraft:carrot", (3, 3.6));
+    m.insert("minecraft:potato", (1, 1.2));
+    m.insert("minecraft:baked_potato", (5, 6.0));
+    m.insert("minecraft:beetroot", (1, 1.2));
+    m.insert("minecraft:apple", (4, 2.4));
+    m.insert("minecraft:golden_apple", (4, 9.6));
+    m.insert("minecraft:enchanted_golden_apple", (4, 9.6));
+    m.insert("minecraft:chorus_fruit", (4, 2.4));
+    m.insert("minecraft:melon_slice", (2, 1.2));
+    m.insert("minecraft:sweet_berries", (2, 0.4));
+    m.insert("minecraft:glow_berries", (2, 0.4));
+    m.insert("minecraft:dried_kelp", (1, 0.6));
+    m.insert("minecraft:honey_bottle", (6, 1.2));
+    m.insert("minecraft:pufferfish", (1, 1.2));
+    m.insert("minecraft:tropical_fish", (1, 1.0));
+    m
+});
+
+pub fn get_food_data(item_id: &str) -> Option<FoodData> {
+    FOOD_MAP.get(item_id).copied()
+}
+//该方法用于判断某个方块是否安全
+
+fn debug (_bot: &Client) {//调试输出,检测运行到没有
+    send_chat("debug");
+}
+pub fn is_air(x: i32, y: i32, z: i32) -> bool {
+    
+    let _bot = bot();
+get_block(x, y, z).is_none_or(|b| b.is_air() || b.is_collision_shape_empty())
+}
+
+/// 计算并更新当前最佳镐子的综合破坏效率
+/// 综合效率 = 基础速度 * (1 + 效率等级 * ENCHANT_EFFICIENCY_BONUS) * 耐久加成
+fn cal_overall_efficiency() -> (f64,i32) {
+    
+    let _bot = bot();
+if let (Some(pickaxe),best_slot) = get_pickaxe() {
+        let efficiency_level = pickaxe.enchantments.iter()
+            .find(|(name, _)| name.contains("efficiency"))
+            .map(|(_, lvl)| *lvl as f64)
+            .unwrap_or(0.0);
+        
+        let unbreaking_level = pickaxe.enchantments.iter()
+            .find(|(name, _)| name.contains("unbreaking"))
+            .map(|(_, lvl)| *lvl as f64)
+            .unwrap_or(0.0);
+        
+        // 基础挖掘速度 * 效率附魔加成 * 耐久加成
+        let base_speed = 1.0; // 基础速度归一化
+        let efficiency_multiplier = 1.0 + efficiency_level * ENCHANT_EFFICIENCY_BONUS;
+        let unbreaking_multiplier = 1.0 + unbreaking_level * ENCHANT_UNBREAKING_BONUS;
+        
+        let overall = base_speed * efficiency_multiplier * unbreaking_multiplier;
+        
+        // 更新全局存储
+        *BEST_EFFICIENCY.lock().unwrap() = overall;
+        (overall, best_slot)
+    } else {
+        (1.0, -1) // 没镐子默认 1.0
+    }
+}
+
+
+
+/// 镐子信息结构体：包含物品類制和附魔
+#[derive(Clone, Debug)]
+pub struct PickaxeInfo {
+    pub item_kind: u16,
+    pub enchantments: Vec<(String, u8)>,
+}
+
+impl PickaxeInfo {
+    pub fn from_item(item: &ItemStack) -> Option<Self> {
+        // 判断是否为镐子（通过物品类型名称）
+        let kind = item.kind();
+        let name = format!("{:?}", kind).to_lowercase();
+        if !name.contains("pickaxe") {
+            return None;
+        }
+
+        // 提取附魔 - azalea 的 ItemStack 可能有 enchantments 方法
+        // 这里暂时返回空，后续可根据 azalea API 补充
+        let enchantments = Vec::new();
+
+        Some(PickaxeInfo {
+            item_kind: kind as u16,
+            enchantments,
+        })
+    }
+}
+
+/// 获取当前存储的综合破坏效率
+pub fn get_overall_efficiency() -> f64 {
+    *BEST_EFFICIENCY.lock().unwrap()
+}
+
+fn parse_hardness(path: &str) {
+    let content = fs::read_to_string(path).unwrap();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("--") { continue; }
+        // 匹配 ['key'] = value,
+        if let Some((key, val)) = line.trim_start_matches('[').trim_end_matches(',').split_once("] = ") {
+            let key = key.trim_matches(|c| c == '\'' || c == '"');
+            if let Ok(v) = val.trim().parse::<f64>() {
+                HARDNESS.lock().unwrap().insert(key.to_string(), v);
+            }
+        }
+    }
+}
+
+/// 位置 → 完整方块 ID（如 "minecraft:stone"）
+pub fn get_block_name(x: i32, y: i32, z: i32) -> Option<String> {
+    
+    let _bot = bot();
+let state = crate::get_block(x, y, z)?;
+    let block_id = Box::<dyn BlockTrait>::from(state).id();
+    Some(format!("minecraft:{}", block_id))
+}
+
+/// BlockState → 完整方块 ID
+pub fn block_state_name(state: &BlockState) -> String {
+    let block_id = Box::<dyn BlockTrait>::from(state.clone()).id();
+    format!("minecraft:{}", block_id)
+}
+
+// 这里的 name 接收 &str，这样无论是 String 还是字符串字面量都能传进来
+fn is_breakable(name: &str) -> bool {
+    // 1. 先锁住这个全局 HashSet
+    let blacklist = block_cannot_break.lock().unwrap();
+
+    // 2. 如果黑名单里【不包含】这个名字，说明它可以被破坏
+    !blacklist.contains(name)
+}
+
+fn is_safe(block_id: &str) -> bool {
+    !block_dangerous.lock().unwrap().contains(block_id)
+}
+
+
+pub fn count_usable_blocks() {
+    
+    let bot = bot();
+let mut total = 0u32;
+    let inventory = match bot.get_inventory() {
+        Ok(inv) => inv,
+        Err(_) => return,
+    };
+
+    if let Some(slots) = inventory.slots() {
+        for stack in slots {
+            let item_kind = stack.kind();
+            let item_id = format!("minecraft:{:?}", item_kind).to_lowercase();
+
+            if BUILD_BLOCKS_WHITELIST.iter().any(|&b| item_id.contains(b)) {
+                total += stack.count() as u32;
+            }
+        }
+    }
+    *tot_block.lock().unwrap() = total as i32;
+}
+
+fn cal_surface_height(x: i32, z: i32) -> i32 {
+    
+    let _bot = bot();
+let mut y = 320;
+    while y >= -64 {
+        if let Some(block) = crate::get_block(x, y, z) {
+            if block.is_air() {
+                y -= 1;
+                continue;
+            } else {
+                return y;
+            }
+        } else {
+            return -64;
+        }
+    }
+    -64
+}
+
+fn get_fall_protection_level() -> i32 {
+    
+    let _bot = bot();
+0
+}
+
+fn get_pickaxe() -> (Option<PickaxeInfo>,i32) {
+    
+    let bot = bot();
+let inventory = match bot.get_inventory() {
+        Ok(inv) => inv,
+        Err(_) => return (None, -1),
+    };
+    let menu = match inventory.menu() {
+        Ok(Some(m)) => m,
+        _ => return (None, -1),
+    };
+    let mut best_pickaxe: Option<PickaxeInfo> = None;
+    let mut best_efficiency = 0u8;
+    let mut best_slot:i32 = -1;
+    let slots: std::ops::RangeInclusive<usize> = 9..=44;
+    for slot_id in slots {
+        if let Some(item) = menu.slot(slot_id) {
+            if item.is_empty() { continue; }
+            if let Some(pickaxe_info) = PickaxeInfo::from_item(&item) {
+                let efficiency_level = pickaxe_info
+                    .enchantments
+                    .iter()
+                    .find(|(name, _)| name.contains("efficiency"))
+                    .map(|(_, level)| *level)
+                    .unwrap_or(0);
+
+                if efficiency_level > best_efficiency {
+                    best_efficiency = efficiency_level;
+                    best_pickaxe = Some(pickaxe_info);
+                    best_slot = slot_id as i32;
+                }
+            }
+        }
+    }
+    (best_pickaxe, best_slot)
+}
+
+fn get_player_chunk() -> (i32, i32) {
+    
+    let _bot = bot();
+let (x, _, z) = get_position();
+    let chunk_x = (x / 16.0).floor() as i32;
+    let chunk_z = (z / 16.0).floor() as i32;
+    (chunk_x, chunk_z)
+}
+
+// 迭代式 DFS，用 Vec 栈替代递归，将椭球内方块缓存到 BLOCK_CACHE
+fn dfs_sync(start: (f64, f64, f64),
+    target: (i32, i32, i32),
+    max_dist: f64,) {
+    let st = start;
+    let ed = (target.0 as f64, target.1 as f64, target.2 as f64);
+    let mut stack = vec![start];
+
+    while let Some(crp) = stack.pop() {
+        let dist = ((crp.0 - st.0).powi(2) + (crp.1 - st.1).powi(2) + (crp.2 - st.2).powi(2)).sqrt()
+            + ((crp.0 - ed.0).powi(2) + (crp.1 - ed.1).powi(2) + (crp.2 - ed.2).powi(2)).sqrt();
+        if dist > max_dist {
+            continue;
+        }
+
+        let pos_i = (f2i(crp.0), f2i(crp.1), f2i(crp.2));
+        let mut cache = BLOCK_CACHE.lock().unwrap();
+        if cache.contains_key(&pos_i) {
+            continue;
+        }
+        cache.insert(pos_i, crate::get_block(pos_i.0, pos_i.1, pos_i.2));
+        drop(cache);
+
+        stack.extend_from_slice(&[
+            (crp.0 + 1.0, crp.1, crp.2),
+            (crp.0 - 1.0, crp.1, crp.2),
+            (crp.0, crp.1 + 1.0, crp.2),
+            (crp.0, crp.1 - 1.0, crp.2),
+            (crp.0, crp.1, crp.2 + 1.0),
+            (crp.0, crp.1, crp.2 - 1.0),
+        ]);
+    }
+}
+
+// 寻路算法: A*, 最小代价计算公式为跑/跳不涉及挖掘,注意计算路径实际上涉及到椭球往上1方块,毕竟玩家2格高
+fn cal_min_cost(current: (f64, f64, f64), goal: (f64, f64, f64), surface_y: f64) -> f64 {
+    let (x1, y1, z1) = current;
+    let (x2, y2, z2) = goal;
+
+    // 1. 完全在地面上
+    if y1 >= surface_y && y2 >= surface_y {
+        let dx = x1 - x2;
+        let dy = y1 - y2;
+        let dz = z1 - z2;
+        return (dx * dx + dy * dy + dz * dz).sqrt() * COST_SURFACE_MOVE;
+    }
+
+    // 2. 完全在地下
+    if y1 < surface_y && y2 < surface_y {
+        let dx = (x1 - x2).abs();
+        let dy = (y1 - y2).abs();
+        let dz = (z1 - z2).abs();
+        let cost_y = if y2 > y1 { COST_UG_UP } else { COST_UG_DOWN };
+        return (dx + dz) * COST_UG_WALK + dy * cost_y;
+    }
+
+    // 3. 跨越边界的情况 (一上一下)
+    // 我们假设最优路径是：在地下垂直挖到地表，然后在地面直线飞向目标
+    let (ug_y, _, surf_pt_y) = if y1 < surface_y {
+        (y1, y2, y2) // current 在下，goal 在上
+    } else {
+        (y2, y1, y1) // goal 在下，current 在上
+    };
+
+    // --- 地下部分代价 ---
+    // 仅计算垂直方向从地下位置到地表的挖掘代价
+    let dy_to_surface = (surface_y - ug_y).abs();
+    // 如果是 current 在下，则为向上挖；如果是 goal 在下，则为向下挖
+    let ug_part_cost = if y1 < surface_y {
+        dy_to_surface * COST_UG_UP
+    } else {
+        dy_to_surface * COST_UG_DOWN
+    };
+
+    // --- 地面部分代价 ---
+    // 计算从地表交点 (x_ug, surface_y, z_ug) 到地面点 (x_surf, y_surf, z_surf) 的直线距离
+    let dx = x1 - x2;
+    let dz = z1 - z2;
+    let dy_above_surface = (surf_pt_y - surface_y).abs(); 
+    
+    // 地面可以使用任意角度直线（欧几里得距离）
+    let surf_dist = (dx * dx + dz * dz + dy_above_surface * dy_above_surface).sqrt();
+    let surf_part_cost = surf_dist * COST_SURFACE_MOVE;
+
+    ug_part_cost + surf_part_cost
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AStarNode {
+    pos: (i32, i32, i32),
+    g: f64,
+    f: f64,
+    parent: Option<(i32, i32, i32)>,
+}
+
+impl Eq for AStarNode {}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn cal_cost_create_space(pos: (i32, i32, i32)) -> f64 {
+    let mut tot_cost = 0.0;
+    let hardness_map = HARDNESS.lock().unwrap();
+
+    for (x, y, z) in [(pos.0, pos.1, pos.2), (pos.0, pos.1 + 1, pos.2)] {
+        if let Some(name) = get_block_name(x, y, z) {
+            if !is_breakable(&name) {
+                return -1.0;
+            }
+            if !is_safe(&name) {
+                return -1.0;
+            }
+            if !is_air(x, y, z) {
+                let hardness = hardness_map.get(&name).copied().unwrap_or(1.0);
+                let efficiency = *BEST_EFFICIENCY.lock().unwrap();
+                tot_cost += hardness * BREAK_COST / efficiency.max(0.1);
+            }
+        }
+    }
+    drop(hardness_map);
+
+    //脚下是空气 → 需要垫方块
+    if is_air(pos.0, pos.1 - 1, pos.2) {
+        tot_cost += PLACE_BLOCK_COST;
+    }
+
+    //检测周围是否有危险方块（挖开后岩浆/水会流进来）
+    for inc in SORROUND_SPACE {
+        let cp = (pos.0 + inc.0, pos.1 + inc.1, pos.2 + inc.2);
+        if let Some(name) = get_block_name(cp.0, cp.1, cp.2) {
+            if !is_safe(&name) {
+                return -1.0;
+            }
+        }
+    }
+
+    tot_cost
+}
+
+fn get_single_block_break_cost(pos: (i32, i32, i32)) -> f64 {
+    let hardness_map = HARDNESS.lock().unwrap();
+    if let Some(name) = get_block_name(pos.0, pos.1, pos.2) {
+        if is_air(pos.0, pos.1, pos.2) {
+            return 0.0;
+        }
+        if !is_breakable(&name) {
+            return -1.0;
+        }
+        //自身已经是危险方块（如岩浆源）→ 不可挖掘
+        if !is_safe(&name) {
+            return -1.0;
+        }
+        //检查6方向：挖掉后相邻的危险流体会涌进来
+        for nxt in HORIZONTAL_NEIGHBORS.iter().chain([&VERTICAL_UP, &VERTICAL_DOWN]) {
+            let ap = (pos.0 + nxt.0, pos.1 + nxt.1, pos.2 + nxt.2);
+            if let Some(nname) = get_block_name(ap.0, ap.1, ap.2) {
+                if !is_safe(&nname) {
+                    return -1.0;
+                }
+            }
+        }
+
+        let hardness = hardness_map.get(&name).copied().unwrap_or(1.0);
+        let efficiency = *BEST_EFFICIENCY.lock().unwrap();
+        return hardness * BREAK_COST / efficiency.max(0.1);
+    }
+    0.0
+}
+
+const MAX_ASTAR_NODES: u32 = 200_000;
+
+fn A_star(start: (f64, f64, f64), goal: (i32, i32, i32)) -> Option<Vec<(f64, f64, f64)>> {
+    let start_i = (f2i(start.0), f2i(start.1), f2i(start.2));
+    let goal_i = goal;
+
+    let mut open_set = BinaryHeap::new();
+    let mut nodes_expanded: u32 = 0;
+
+    let h = heuristic(start_i, goal_i, start_i);
+    open_set.push(AStarNode { pos: start_i, g: 0.0, f: h, parent: None });
+    VISITED_CACHE.lock().unwrap().insert(start_i, 0.0);
+
+    while let Some(current) = open_set.pop() {
+        nodes_expanded += 1;
+        if nodes_expanded > MAX_ASTAR_NODES {
+            println!("[DEBUG] A* exceeded node limit ({MAX_ASTAR_NODES}), aborting");
+            return None;
+        }
+        if current.pos == goal_i {
+            let mut path = Vec::new();
+            let mut pos = goal_i;
+            path.push((pos.0 as f64, pos.1 as f64, pos.2 as f64));
+            let father = BEST_FATHER.lock().unwrap();
+            while let Some(&parent) = father.get(&pos) {
+                pos = parent;
+                path.push((pos.0 as f64, pos.1 as f64, pos.2 as f64));
+            }
+            path.reverse();
+            return Some(path);
+        }
+
+        {
+            let visited = VISITED_CACHE.lock().unwrap();
+            if current.g > *visited.get(&current.pos).unwrap_or(&f64::INFINITY) {
+                continue;
+            }
+        }
+
+        for nxt in HORIZONTAL_NEIGHBORS.iter() {
+            let nxp = (nxt.0+current.pos.0, nxt.1+current.pos.1, nxt.2+current.pos.2);
+            let cost = cal_cost_create_space(nxp);
+            if cost < 0.0 { continue; }
+            let ng = current.g + WALK_COST + cost;
+            {
+                let mut visited = VISITED_CACHE.lock().unwrap();
+                let mut father = BEST_FATHER.lock().unwrap();
+                if ng < *visited.get(&nxp).unwrap_or(&f64::INFINITY) {
+                    visited.insert(nxp, ng);
+                    father.insert(nxp, current.pos);
+                    let crh = heuristic(nxp, goal_i, start_i);
+                    if crh.is_finite() {
+                        open_set.push(AStarNode{pos: nxp, g: ng, f: ng + crh, parent: Some(current.pos)});
+                    }
+                }
+            }
+        }
+
+        //再遍历平地对角线,必须为空地,即无需挖掘,否则会回到情况1
+        // 遍历平地对角线 (1,0,1), (1,0,-1) 等
+        for nxt in HORIZONTAL_DIAGNAL.iter() {
+            let (dx, dy, dz) = *nxt;
+            let nxp = (current.pos.0 + dx, current.pos.1 + dy, current.pos.2 + dz);
+
+            let side1 = (current.pos.0 + dx, current.pos.1, current.pos.2);
+            let side2 = (current.pos.0, current.pos.1, current.pos.2 + dz);
+
+            let is_path_clear =
+                is_air(nxp.0, nxp.1, nxp.2) && is_air(nxp.0, nxp.1 + 1, nxp.2) &&
+                    is_air(side1.0, side1.1, side1.2) && is_air(side1.0, side1.1 + 1, side1.2) &&
+                    is_air(side2.0, side2.1, side2.2) && is_air(side2.0, side2.1 + 1, side2.2);
+
+            if !is_path_clear {
+                continue;
+            }
+
+            if is_air(nxp.0, nxp.1 - 1, nxp.2) {
+                continue;
+            }
+
+            let ng = current.g + WALK_COST * 1.41;
+            {
+                let mut visited = VISITED_CACHE.lock().unwrap();
+                let mut father = BEST_FATHER.lock().unwrap();
+                if ng < *visited.get(&nxp).unwrap_or(&f64::INFINITY) {
+                    visited.insert(nxp, ng);
+                    father.insert(nxp, current.pos);
+                    let crh = heuristic(nxp, goal_i, start_i);
+                    if crh.is_finite() {
+                        open_set.push(AStarNode { pos: nxp, g: ng, f: ng + crh, parent: Some(current.pos) });
+                    }
+                }
+            }
+        }
+        for nxt in VERTICAL_UP_DIAGNAL.iter() {
+            let (dx, dy, dz) = *nxt;
+            let nxp = (current.pos.0 + dx, current.pos.1 + dy, current.pos.2 + dz);
+
+            let mut totc: f64 = 0.0;
+
+            let head_bonk_pos = (current.pos.0, current.pos.1 + 2, current.pos.2);
+            let cost_head = get_single_block_break_cost(head_bonk_pos);
+
+            if cost_head < 0.0 { continue; }
+            totc += cost_head;
+
+            let cost_dest = cal_cost_create_space(nxp);
+
+            if cost_dest < 0.0 { continue; }
+            totc += cost_dest;
+
+            totc += JUMP_COST;
+            totc += WALK_COST;
+
+
+            if is_air(nxp.0, nxp.1 - 1, nxp.2) {
+                continue;
+            }
+
+            let ng = current.g + totc;
+            {
+                let mut visited = VISITED_CACHE.lock().unwrap();
+                let mut father = BEST_FATHER.lock().unwrap();
+                if ng < *visited.get(&nxp).unwrap_or(&f64::INFINITY) {
+                    visited.insert(nxp, ng);
+                    father.insert(nxp, current.pos);
+                    let crh = heuristic(nxp, goal_i, start_i);
+                    if crh.is_finite() {
+                        open_set.push(AStarNode { pos: nxp, g: ng, f: ng + crh, parent: Some(current.pos) });
+                    }
+                }
+            }
+        }
+        {
+            let (dx, dy, dz) = VERTICAL_UP;
+            let nxp = (current.pos.0 + dx, current.pos.1 + dy + 1, current.pos.2 + dz);
+            let mut totc = get_single_block_break_cost(nxp);
+            if totc < 0.0 { continue; }
+            totc += PLACE_BLOCK_COST;
+            totc += JUMP_COST;
+            let ng = current.g + totc;
+            {
+                let mut visited = VISITED_CACHE.lock().unwrap();
+                let mut father = BEST_FATHER.lock().unwrap();
+                if ng < *visited.get(&nxp).unwrap_or(&f64::INFINITY) {
+                    visited.insert(nxp, ng);
+                    father.insert(nxp, current.pos);
+                    let crh = heuristic(nxp, goal_i, start_i);
+                    if crh.is_finite() {
+                        open_set.push(AStarNode { pos: nxp, g: ng, f: ng + crh, parent: Some(current.pos) });
+                    }
+                }
+            }
+        }
+        for nxt in VERTICAL_FORWARD_DOWN.iter() {
+            let (dx, _dy, dz) = nxt;
+            //遍历到底部
+            let mut fall_y = current.pos.1;
+            let mut fall_dist:f64 = 0.0;
+            while fall_y >= -64 && is_air(current.pos.0 + dx, fall_y, current.pos.2 + dz) {
+                fall_y -= 1;
+                fall_dist += 1.0;
+                if fall_dist > *HEALTH.lock().unwrap() { //每掉落1格,多掉1血
+                    break;
+                }
+            }
+
+            // 机器人下落的脚底空气位置是地面的上一格
+            let landing_y = fall_y + 1;
+            if landing_y >= current.pos.1 {
+                continue; // 不是向下落的移动，忽略
+            }
+
+            // 机器人下落入口的头部空间 (current.pos.1 + 1) 必须是空气
+            if !is_air(current.pos.0 + dx, current.pos.1 + 1, current.pos.2 + dz) {
+                continue;
+            }
+
+            // 检查整个下落垂直通道（从地面到头部空间）每个方块是否安全（无岩浆、水等）
+            let mut is_path_safe = true;
+            for y in fall_y..=(current.pos.1 + 1) {
+                if let Some(name) = get_block_name(current.pos.0 + dx, y, current.pos.2 + dz) {
+                    if !is_safe(&name) {
+                        is_path_safe = false;
+                        break;
+                    }
+                }
+            }
+            if !is_path_safe {
+                continue;
+            }
+
+            let nxp = (current.pos.0 + dx, landing_y, current.pos.2 + dz);
+            let drop_height = (current.pos.1 - landing_y) as f64;
+            let totc =(drop_height - 3.0).max(0.0) * COST_DAMAGE + WALK_COST;
+            let ng = current.g + totc;
+            {
+                let mut visited = VISITED_CACHE.lock().unwrap();
+                let mut father = BEST_FATHER.lock().unwrap();
+                if ng < *visited.get(&nxp).unwrap_or(&f64::INFINITY) {
+                    visited.insert(nxp, ng);
+                    father.insert(nxp, current.pos);
+                    let crh = heuristic(nxp, goal_i, start_i);
+                    if crh.is_finite() {
+                        open_set.push(AStarNode { pos: nxp, g: ng, f: ng + crh, parent: Some(current.pos) });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn swap_to_best_pickaxe() {
+    
+    let bot = bot();
+let inv = bot.get_inventory().unwrap();
+    let menu = match inv.menu().unwrap() {
+        Some(m) => m,
+        None => return,
+    };
+    let hotbar_start = 36;
+    let hotbar_slots = hotbar_start..=44;
+    let main_inv = 9..=35;
+
+    // 先在主背包找
+    for slot in main_inv {
+        if let Some(name) = menu.slot(slot) {
+            if !name.is_empty() && format!("{:?}", name.kind()).to_lowercase().contains("pickaxe") {
+                inv.click(SwapClick {
+                    source_slot: slot as u16,
+                    target_slot: bot.selected_hotbar_slot().unwrap(),
+                });
+                return;
+            }
+        }
+    }
+    // 在快捷栏找（不占用主手槽位）
+    let cur = bot.selected_hotbar_slot().unwrap() as usize;
+    for slot in hotbar_slots {
+        if slot == hotbar_start + cur { continue; }
+        if let Some(name) = menu.slot(slot) {
+            if !name.is_empty() && format!("{:?}", name.kind()).to_lowercase().contains("pickaxe") {
+                inv.click(SwapClick {
+                    source_slot: slot as u16,
+                    target_slot: cur as u8,
+                });
+                return;
+            }
+        }
+    }
+}
+
+pub fn swap_to_usable_block() {
+    
+    let bot = bot();
+let inv = bot.get_inventory().unwrap();
+    let menu = match inv.menu().unwrap() {
+        Some(m) => m,
+        None => return,
+    };
+    let main_inv = 9..=35;
+
+    for slot in main_inv {
+        if let Some(item) = menu.slot(slot) {
+            if item.is_empty() { continue; }
+            let item_id = format!("minecraft:{:?}", item.kind()).to_lowercase();
+            if BUILD_BLOCKS_WHITELIST.iter().any(|&b| item_id.contains(b)) {
+                inv.click(SwapClick {
+                    source_slot: slot as u16,
+                    target_slot: bot.selected_hotbar_slot().unwrap(),
+                });
+                return;
+            }
+        }
+    }
+}
+
+pub fn mine_block(pos: (i32, i32, i32)) {
+    let bot = bot();
+    swap_to_best_pickaxe();
+    crate::look_at(pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+    bot.start_mining(BlockPos::new(pos.0, pos.1, pos.2));
+    *IS_MINING.lock().unwrap() = true;
+}
+
+fn euclidean_dist(p1: (i32, i32, i32), p2: (i32, i32, i32)) -> f64 {
+    let dx = (p1.0 - p2.0) as f64;
+    let dy = (p1.1 - p2.1) as f64;
+    let dz = (p1.2 - p2.2) as f64;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn heuristic(a: (i32, i32, i32), b: (i32, i32, i32), start: (i32, i32, i32)) -> f64 {
+    let dist_start_to_current = euclidean_dist(start, a);
+    let dist_current_to_goal = euclidean_dist(a, b);
+    let dist_start_to_goal = euclidean_dist(start, b);
+
+    // 超界判断：当前点偏离起始点与目标点连线过远
+    if dist_start_to_goal > 0.0 && dist_start_to_current + dist_current_to_goal >= 3.0 * dist_start_to_goal {
+        return f64::INFINITY;
+    }
+
+    let dx = (a.0 - b.0).abs() as f64;
+    let dy = (a.1 - b.1).abs() as f64;
+    let dz = (a.2 - b.2).abs() as f64;
+    dx.max(dy).max(dz)
+}
+fn summon_invisible_glow_block(vec: (i32, i32, i32)) {
+    let block_x = f64::from(vec.0);
+    let block_y = f64::from(vec.1);
+    let block_z = f64::from(vec.2);
+    
+    // 用 r#""# 原始字符串避免转义 JSON 里的双引号
+    let command = format!(
+        r#"/summon falling_block {} {} {} {{BlockState:{{Name:"minecraft:sand"}}, Time:-2147483648, NoGravity:1b, Glowing:1b, ActiveEffects:[{{Id:14,Amplifier:0,Duration:999999,ShowParticles:0b}}]}}"#,
+        block_x, block_y, block_z
+    );
+    
+    crate::send_chat(&command);
+}
+fn summon_minecraft_particles(vec: (i32, i32, i32), particle_type: &str) {
+    let block_x = f64::from(vec.0) + 0.5;
+    let block_y = f64::from(vec.1) + 0.5;
+    let block_z = f64::from(vec.2) + 0.5;
+    crate::send_chat(&format!("/particle minecraft:{} {} {} {} 0 0 0 0 1",
+                 particle_type, block_x, block_y, block_z)
+    );
+}
+
+/// 方块坐标 -> 上表面中心站立位置 (玩家脚底坐标)
+fn block_center(bx: i32, by: i32, bz: i32) -> (f64, f64, f64) {
+    (bx as f64 + 0.5, by as f64, bz as f64 + 0.5)
+}
+
+
+
+fn place_block(x: i32, y: i32, z: i32) -> bool {
+    send_chat("place block");
+    let bot = bot();
+swap_to_usable_block();
+    let below = BlockPos::new(x, y - 1, z);
+    crate::look_at(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+    bot.block_interact(below);
+    true
+}
+
+fn start_move_forward(target: (f64, f64, f64)) -> bool {
+    let (tx, ty, tz) = target;
+    let (bx, by, bz) = (f2i(tx), f2i(ty) - 1, f2i(tz));
+
+    // 阻挡检测
+    for y_off in 0..2 {
+        let check_pos = (bx, by + 1 + y_off, bz);
+        if !is_air(check_pos.0, check_pos.1, check_pos.2) {
+            if let Some(name) = get_block_name(check_pos.0, check_pos.1, check_pos.2) {
+                if !is_breakable(&name) || !is_safe(&name) { return false; }
+                mine_block(check_pos);
+                return true;
+            }
+        }
+    }
+
+    // 悬空搭路
+    if is_air(bx, by, bz) {
+        if *tot_block.lock().unwrap() <= 0 { return false; }
+        place_block(bx, by, bz);
+    }
+    send_chat("walk");
+
+    crate::look_at(tx, ty + 0.62, tz);
+    walk_forward();
+    true
+}
+
+fn start_move_diagonal(target: (f64, f64, f64)) -> bool {
+    let pos = get_position();
+    let side1 = (f2i(target.0), f2i(pos.1), f2i(pos.2));
+    let side2 = (f2i(pos.0), f2i(pos.1), f2i(target.2));
+    if !is_air(side1.0, side1.1, side1.2) || !is_air(side2.0, side2.1, side2.2) {
+        return false;
+    }
+    send_chat("horizontal_diagonal");
+    start_move_forward(target)
+}
+
+fn start_move_forward_up(target: (f64, f64, f64)) -> bool {
+    let pos = get_position();
+    let head_bonk = (f2i(pos.0), f2i(pos.1) + 1, f2i(pos.2));
+    if !is_air(head_bonk.0, head_bonk.1, head_bonk.2) {
+        return false;
+    }
+    crate::look_at(target.0, target.1 + 1.62, target.2);
+    walk_forward();
+    jump();
+    send_chat("forward_up");
+    true
+}
+
+fn start_move_down(target: (f64, f64, f64)) -> bool {
+    let pos = get_position();
+    let fall_dist = pos.1 - target.1;
+    if fall_dist > 3.0 {
+        return false;
+    }
+    crate::look_at(target.0, target.1 + 0.62, target.2);
+    walk_forward();
+    send_chat("down");
+    true
+}
+
+fn start_move_up(target: (f64, f64, f64)) -> bool {
+    let pos = get_position();
+    if *tot_block.lock().unwrap() <= 0 { return false; }
+
+    // 1. 挖掘头顶方块以腾出跳跃高度
+    let head_pos = (f2i(pos.0), f2i(pos.1) + 2, f2i(pos.2));
+    if !is_air(head_pos.0, head_pos.1, head_pos.2) {
+        if let Some(name) = get_block_name(head_pos.0, head_pos.1, head_pos.2) {
+            if !is_breakable(&name) || !is_safe(&name) { return false; }
+            mine_block(head_pos);
+            return true;
+        }
+    }
+
+    // 2. 垫脚（Pillaring）逻辑
+    // 我们的起步脚底高度是目标高度的下一格
+    let start_y = (target.1 - 1.0).floor() as i32;
+    let feet_block = (f2i(target.0), start_y, f2i(target.2));
+
+    // 如果机器人跳跃上升高度比起步位置高了至少 1.0 格（脚底已越过放置区），则在脚下放置方块
+    if pos.1 >= (feet_block.1 as f64 + 0.2 ){
+        if is_air(feet_block.0, feet_block.1, feet_block.2) {
+            place_block(feet_block.0, feet_block.1,
+
+                        feet_block.2);
+        }
+    } else if pos.1 < (feet_block.1 as f64 + 0.1) {
+        // 仅在接近地面高度时起跳，防止在空中重复起跳
+        jump();
+    }
+    true
+}
+
+fn start_move_precise(target: (f64, f64, f64)) {
+    let bot = bot();
+    let pos = get_position();
+    let dx = target.0 - pos.0;
+    let dz = target.2 - pos.2;
+    let dist_sq = dx * dx + dz * dz;
+
+    if dist_sq < 0.0225 {
+        stop();
+        let _ = bot.set_crouching(false);
+        return;
+    }
+    send_chat("precise");
+    crate::look_at(target.0, target.1 + 0.62, target.2);
+    let _ = bot.set_crouching(dist_sq < 1.0);
+    walk_forward();
+}
+
+fn check_stepped(target: (f64, f64, f64), kind: &StepKind) -> StepStatus {
+    let pos = get_position();
+    let dx = target.0 - pos.0;
+    let dz = target.2 - pos.2;
+    let dy = target.1 - pos.1;
+
+    let result = match kind {
+        StepKind::Precise => {
+            if (dx * dx + dz * dz) < 0.07 && dy.abs() < 0.2 {
+                send_chat("precise_true");
+                StepStatus::Reached
+            } else {
+                StepStatus::FarAway
+            }
+        },
+        _ => {
+            if (dx * dx + dz * dz) < 0.13 && dy.abs() < 0.2{
+                StepStatus::Reached
+            } else if (dx * dx + dz * dz) < 0.27 && dy.abs() < 0.3{
+                StepStatus::Near
+            } else {
+                StepStatus::FarAway
+            }
+        },
+    };
+
+    result
+}
+//该方法用于检测路径上的方块变化,若变数积累到一定程度,则重新规划路径, 1:将原来挡路的破坏->评分+....
+/*
+后续用在//top的
+let pos = get_position();
+    {
+        let mut sh = SURFACE_HEIGHT.lock().unwrap();
+        *sh = cal_surface_height(pos.0 as i32, pos.2 as i32);
+    }
+*/
+
+// -161, 20, 283
+
+
+fn update_health() {
+    
+    let bot = bot();
+// 在 Azalea 中，生命值存储在 azalea::entity::metadata::Health 组件中
+    // 它通常是一个包装了 f32 的结构体
+    if let Ok(health_ptr) = bot.component::<azalea::entity::metadata::Health>() {
+        let mut h = HEALTH.lock().unwrap();
+
+        // health_ptr 是一个组件引用，我们解引用它获得里面的 f32 数值
+        // 并将其转换为你全局变量要求的 f64
+        *h = **health_ptr as f64;
+    }
+}
+
+fn check_change(_bot: &azalea::Client,tick:u64) {
+    if tick/20==0 {// 每1秒更新下剩余方块
+        count_usable_blocks();
+    }
+    update_health();
+}
+
+/// 返回 true 表示找到路径并填入 PATH_CACHE，false 表示无路可走
+fn compute_path(start: (f64, f64, f64), goal: (i32, i32, i32)) -> bool {
+    let path = A_star(start, goal);
+    if let Some(path) = path {
+        let mut cache = PATH_CACHE.lock().unwrap();
+        cache.clear();
+        for p in &path {
+            cache.push_back(*p);
+        }
+        println!("[DEBUG] compute_path: {} waypoints", path.len());
+        if *is_debug.lock().unwrap() {
+            show_path(&path);
+        }
+        true
+    } else {
+        println!("[DEBUG] compute_path: No path found");
+        false
+    }
+}
+
+
+fn show_path(path: &[(f64, f64, f64)]) {
+    for p in path {
+        summon_invisible_glow_block((f2i(p.0), f2i(p.1), f2i(p.2)));
+    }
+}
+
+//该方法用于遇到问题需要重新规划路线
+// 每 tick 由 algo::tick 调用一次，一次只处理一个步骤（无 spawn，无内部循环）
+pub async fn exec_path() {
+    
+    let _bot = bot();
+if IS_EXECUTING.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    if let Err(reason) = exec_path_one_step().await {
+        println!("[DEBUG] exec_path error: {reason}");
+    }
+    reset_executing();
+}
+
+async fn exec_path_one_step() -> Result<(), String> {
+    
+    let bot = bot();
+if *IS_PAUSE.lock().unwrap() {
+        return Ok(());
+    }
+    // 若当前没有目标、没有执行中的步骤、且路径缓存已空，则直接返回，避免每 tick 冗余调用 stop()
+    if TARGET.lock().unwrap().is_none() && CUR_STEP.lock().unwrap().is_none() && PATH_CACHE.lock().unwrap().is_empty() {
+        return Ok(());
+    }
+    // 路径已改变：重新算路
+    if { let mut tc = IS_TARGET_CHANGE.lock().unwrap(); if *tc { *tc = false; true } else { false } } {
+        send_chat("target change");
+        VISITED_CACHE.lock().unwrap().clear();
+        BEST_FATHER.lock().unwrap().clear();
+        let pos = get_position();
+        let goal = *TARGET.lock().unwrap();
+        println!("[DEBUG] exec_path: IS_TARGET_CHANGE, pos={pos:?}, target={goal:?}");
+        if let Some(g) = goal {
+            if !compute_path(pos, g) {
+                *IS_PAUSE.lock().unwrap() = true;
+                return Err("no path".into());
+            }
+            let cache = VISITED_CACHE.lock().unwrap();
+            let Some(cost) = cache.get(&(g.0, g.1, g.2)) else{
+                return Err("no path".into());
+            };
+            if *is_debug.lock().unwrap() {//打印路径调试
+                send_chat(&format!("[DEBUG] path computed, {} waypoints, estimate {} cost",
+                                        PATH_CACHE.lock().unwrap().len(), cost));
+            }
+        }
+    }
+    // 挖掘进行中
+    if *IS_MINING.lock().unwrap() {
+        if !bot.is_mining() { *IS_MINING.lock().unwrap() = false; }
+        else { return Ok(()); }
+    }
+
+    // 当前步骤进行中 → 检查是否完成/超时并高频驱动动作
+    let step_opt = CUR_STEP.lock().unwrap().clone();
+    if let Some(step) = step_opt {
+        if step.start_time.elapsed() > MOVEMENT_TIMEOUT || *TRIED_TIMES.lock().unwrap() >= 6 {
+            stop();
+            *CUR_STEP.lock().unwrap() = None;
+            *IS_TARGET_CHANGE.lock().unwrap() = true;
+            return Err("Step timeout, repathing".into());
+        }
+        
+        match check_stepped(step.target, &step.kind) {
+            StepStatus::Reached => {
+                stop();
+                *CUR_STEP.lock().unwrap() = None;
+                return Ok(());
+            }
+            StepStatus::Near | StepStatus::FarAway => {
+                if protection_time.lock().unwrap().elapsed() > std::time::Duration::from_millis(10) {
+                    let current_trend = { *CURRENT_TREND.lock().unwrap() };
+                    if current_trend == MovementTrend::DriftingAway {
+                        // 1. 执行物理动作：停下、看准、慢走
+                        start_move_precise(step.target);
+
+                        // 2. 更新指示器（核心！）
+                        let mut step_guard = CUR_STEP.lock().unwrap();
+                        if let Some(ref mut current_active_step) = *step_guard {
+                            current_active_step.kind = StepKind::Precise;
+                            current_active_step.start_time = Instant::now();
+                            *TRIED_TIMES.lock().unwrap() += 1;
+                        }
+
+                        send_chat("[System] Drifting! Switching to Precise mode.");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // 如果没有到达，且没有触发漂移，则在每个高频执行循环中持续驱动当前步骤的动作执行
+        match step.kind {
+            StepKind::Forward => { start_move_forward(step.target); }
+            StepKind::ForwardUp => { start_move_forward_up(step.target); }
+            StepKind::Down => { start_move_down(step.target); }
+            StepKind::Up => { start_move_up(step.target); }
+            StepKind::Diagonal => { start_move_diagonal(step.target); }
+            StepKind::Precise => { start_move_precise(step.target); }
+        }
+
+        return Ok(());
+    }
+
+    //重置protection time
+    *protection_time.lock().unwrap()=Instant::now();
+
+    //清零TRIED_TIMES
+    *TRIED_TIMES.lock().unwrap() = 0;
+
+    // 取下一个路径点
+    let next = match PATH_CACHE.lock().unwrap().pop_front() {
+        Some(n) => n,
+        None => {
+            stop();
+            *TARGET.lock().unwrap() = None;
+            return Ok(());
+        }
+    };
+    let target = (next.0 + 0.5, next.1, next.2 + 0.5);
+
+    let pos = get_position();
+    let dx = target.0 - pos.0;
+    let dz = target.2 - pos.2;
+    let dist = (dx * dx + dz * dz).sqrt();
+    let dy = target.1 - pos.1;
+
+    let kind = if dist < 0.15 && dy.abs() < 0.2 {
+        return Ok(());
+    } else if dy.abs() > 0.5 {
+        if dist < 0.3 {
+            if dy > 0.0 { StepKind::Up } else { StepKind::Down }
+        } else {
+            if dy > 0.3 { StepKind::ForwardUp } else { StepKind::Forward }
+        }
+    } else if dist > 0.5 {
+        if (dx.abs() - dz.abs()).abs() > 0.06 {
+            StepKind::Forward
+        } else {
+            StepKind::Diagonal
+        }
+    } else {
+        StepKind::Precise
+    };
+
+    let ok = match kind {
+        StepKind::Forward => start_move_forward(target),
+        StepKind::Diagonal => start_move_diagonal(target),
+        StepKind::ForwardUp => start_move_forward_up(target),
+        StepKind::Down => start_move_down(target),
+        StepKind::Up => start_move_up(target),
+        StepKind::Precise => { start_move_precise(target); true }
+    };
+
+    if !ok {
+        stop();
+        *IS_TARGET_CHANGE.lock().unwrap() = true;
+        return Err("Cannot move, repathing".into());
+    }
+
+    *CUR_STEP.lock().unwrap() = Some(ActiveStep {
+        kind,
+        target,
+        start_time: Instant::now(),
+    });
+    Ok(())
+}
+
+
+pub fn handle_chat(msg: &str, sender_name: &str, sender: EntityRef) {
+    
+    let _bot = bot();
+println!("[DEBUG] handle_chat: msg={msg:?}, sender={sender_name}");
+    if let Some(cmd) = msg.strip_prefix('!') {
+        let cmd_name = cmd.split_whitespace().next().unwrap_or("");
+        let sender_pos = match sender.position() {
+            Ok(p) => p,
+            Err(_) => { println!("[DEBUG] failed to get sender position"); return; }
+        };
+        match cmd_name {
+            "stop" => {
+            }
+            "come" => {
+                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                match parts.len() {
+                    1 => {
+                        let pos = sender_pos;
+                        *TARGET.lock().unwrap() = Some((f2i(pos.x), f2i(pos.y), f2i(pos.z)));
+                        *IS_TARGET_CHANGE.lock().unwrap() = true;
+                        send_chat(&format!("Coming to {}", sender_name));
+                    }
+                    4 => {
+                        if let (Ok(x), Ok(y), Ok(z)) = (
+                            parts[1].parse::<i32>(),
+                            parts[2].parse::<i32>(),
+                            parts[3].parse::<i32>(),
+                        ) {
+                            *TARGET.lock().unwrap() = Some((x, y, z));
+                            *IS_TARGET_CHANGE.lock().unwrap() = true;
+                            send_chat(&format!("Coming to {} {} {}", x, y, z));
+                        }
+                    }
+                    _ => send_chat("ERR: !come [x y z] — missing parameters"),
+                }
+            }
+            "pause"=> {
+                *IS_PAUSE.lock().unwrap() = true;
+                send_chat("paused");
+            }
+            "resume" => {
+                *IS_PAUSE.lock().unwrap() = false;
+                send_chat("resumed");
+            }
+            _ => send_chat("Unknown command, use !help for information"),
+        }
+    }
+}
+
+fn INIT(){
+    
+    let bot = bot();
+//计算地平面高度
+    let pos = get_position();
+    {
+        let mut sh = SURFACE_HEIGHT.lock().unwrap();
+        *sh = cal_surface_height(f2i(pos.0), f2i(pos.2));
+    }
+    //读取硬度数据
+    parse_hardness(PATH);
+    *is_init.lock().unwrap() = true;
+    let _ = cal_overall_efficiency();
+
+    // exec_path 50Hz高频任务
+    tokio::spawn(async move {
+        println!("[System] High-frequency exec_path task started (50Hz).");
+        let mut interval = tokio::time::interval(Duration::from_millis(20)); // 20ms = 50Hz
+        loop {
+            interval.tick().await;
+            exec_path().await;
+        }
+    });
+
+    //cal_dist任务
+    let _bot_clone = bot.clone();
+    tokio::spawn(async move {
+        println!("[System] High-frequency distance monitor started.");
+        let mut interval = tokio::time::interval(Duration::from_millis(10)); // 10ms = 100Hz
+        let mut history = std::collections::VecDeque::with_capacity(20);
+
+        loop {
+            interval.tick().await;
+
+            // 1. 检查是否有正在执行的步骤
+            let active_step = {
+                let guard = CUR_STEP.lock().unwrap();
+                guard.clone()
+            };
+
+            if let Some(step) = active_step {
+                let (px, py, pz) = get_position();
+                let (tx, ty, tz) = step.target;
+
+                // 计算三维距离平方 (省去开方，性能更高)
+                let dist_sq = (px - tx).powi(2) + (py - ty).powi(2) + (pz - tz).powi(2);
+
+                if history.is_empty() {
+                    for _ in 0..20 {
+                        history.push_back(dist_sq);
+                    }
+                }
+                history.push_back(dist_sq);
+                history.pop_front();
+
+                // 2. 判断趋势并更新全局变量
+                let mut trend_guard = CURRENT_TREND.lock().unwrap();
+                let first = history.front().unwrap();
+                let diff = dist_sq - *first; // 200ms 内的总体距离变化
+
+                if diff < -0.05 {
+                    *trend_guard = MovementTrend::ClosingIn;
+                } else if diff > 0.05 {
+                    *trend_guard = MovementTrend::DriftingAway;
+                } else {
+                    *trend_guard = MovementTrend::Stuck;
+                }
+
+                let mut last = last_dist.lock().unwrap();
+                *last = dist_sq; // 更新旧距离
+            } else {
+                // 如果没有任务，重置状态
+                history.clear();
+                let mut last = last_dist.lock().unwrap();
+                *last = 9999.0;
+                let mut trend_guard = CURRENT_TREND.lock().unwrap();
+                *trend_guard = MovementTrend::Stuck;
+            }
+        }
+    });
+}
+
+// ============ 主程序 ============
+pub async fn tick() {
+    
+    let bot = bot();
+let tick_val = {
+        let mut t = TICK.lock().unwrap();
+        *t += 1;
+        *t
+    };
+
+    if !*is_init.lock().unwrap() {
+        INIT();
+    }
+    if tick_val % 5 == 0 {
+        check_change(bot, tick_val);
+    }
+}
